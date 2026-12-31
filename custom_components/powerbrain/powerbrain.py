@@ -15,6 +15,12 @@ API_VAR_VAL = "&val="
 API_SET_METER = "/cnf?cmd=set_ajax_meter"
 API_GET_DEVICES_CFG = "/cnf?cmd=get_devices"
 API_SET_DEVICE_CFG = "/cnf?cmd=set_device"
+API_MODBUS_EVSE = "/cnf?cmd=modbus&device=evse"
+
+# Registers of the wallbox built into the Power Brain, see
+# https://cfos-emobility.de/en/cfos-power-brain/modbus-registers.htm
+REG_RELAY_SELECT = 8087  # 0 = 3-phase contactor, 1 = 1-phase contactor
+STATE_NO_VEHICLE = 1  # "state" in get_dev_info: waiting, no vehicle connected
 
 
 class AuthenticationError(Exception):
@@ -74,6 +80,14 @@ class Powerbrain:
         for k, device in self.devices.items():
             attr = next((x for x in dev_info["devices"] if x["dev_id"] == k), "")
             device.update_status(attr)
+
+    def get_device_state(self, dev_id: str):
+        """Read the current state of a device."""
+        dev_info = requests.get(self.host + API_GET_DEV_INFO, timeout=5).json()
+        return next(
+            (x.get("state") for x in dev_info["devices"] if x["dev_id"] == dev_id),
+            None,
+        )
 
     def enter_rfid(self, rfid, dev=""):
         """Enter RFID or PIN code."""
@@ -210,35 +224,35 @@ class Powerbrain:
         )
         response.raise_for_status()
 
-    def set_phase_mode(self, dev_id: str, phases: int):
-        """Set phase mode for an EVSE.
-
-        phases: 1 = single-phase (L1 only), 3 = three-phase (L1+L2+L3).
-        Uses Modbus register 8044 via device=meter1 (built-in EVSE Modbus alias).
-        Value: 1 = L1 only, 7 = L1+L2+L3.
-        Note: used_phases in get_dev_info reflects active phases during charging;
-        the register value is the configured target applied on next session start.
-        """
-        value = 1 if phases == 1 else 7
+    def read_evse_register(self, register: int) -> int:
+        """Read a Modbus register of the built-in wallbox."""
         response = requests.get(
-            f"{self.host}/cnf?cmd=modbus&device=meter1&write=8044&value={value}",
+            f"{self.host}{API_MODBUS_EVSE}&read={register}",
             timeout=5,
             auth=(self.username, self.password),
         )
         response.raise_for_status()
+        value = response.json()
+        if isinstance(value, list) and len(value) == 1:
+            value = value[0]
+        # Errors are reported as a string with HTTP status 200
+        try:
+            return int(value)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Reading register {register} failed: {value}") from exc
 
-    def get_phase_mode(self) -> int:
-        """Read current phase mode from Modbus register 8044 (device=meter1).
-
-        Returns 1 for single-phase or 7 for three-phase.
-        """
+    def write_evse_register(self, register: int, value: int):
+        """Write a Modbus register of the built-in wallbox."""
         response = requests.get(
-            f"{self.host}/cnf?cmd=modbus&device=meter1&read=8044",
+            f"{self.host}{API_MODBUS_EVSE}&write={register}&value={value}",
             timeout=5,
             auth=(self.username, self.password),
         )
         response.raise_for_status()
-        return int(response.json())
+        # Errors are reported as a string with HTTP status 200
+        answer = response.text.lower()
+        if any(word in answer for word in ("unknown", "bad", "error")):
+            raise ValueError(f"Writing register {register} failed: {response.text}")
 
 
 class Device:
@@ -303,13 +317,50 @@ class Evse(Device):
         """Set charging rules for this EVSE. See Powerbrain.set_charging_rules for rule format."""
         self.brain.set_charging_rules(self.dev_id, rules)
 
-    def set_phase_mode(self, phases: int):
-        """Set phase mode: 1 = single-phase, 3 = three-phase."""
-        self.brain.set_phase_mode(self.dev_id, phases)
+    phases = None  # selected contactor: 1 or 3, None if unknown
+    phase_lock = True  # only allow switching while no vehicle is connected
 
-    def get_phase_mode(self) -> int:
-        """Read current configured phase mode from register 8044. Returns 1 or 7."""
-        return self.brain.get_phase_mode()
+    @property
+    def is_internal(self) -> bool:
+        """Whether this is the wallbox built into the Power Brain (address evse:)."""
+        return "evse:" in self.attributes.values()
+
+    def update_status(self, attr):
+        """Update attributes and the selected contactor."""
+        super().update_status(attr)
+        self.update_phase_mode()
+
+    def update_phase_mode(self):
+        """Read which contactor is selected."""
+        if not self.is_internal:
+            return
+        try:
+            relay = self.brain.read_evse_register(REG_RELAY_SELECT)
+        except (requests.RequestException, ValueError):
+            # Older hardware has no second contactor; keep the other values working
+            self.phases = None
+            return
+        self.phases = {0: 3, 1: 1}.get(relay)
+
+    def set_phase_mode(self, phases: int):
+        """Switch the built-in wallbox to 1 or 3 phases."""
+        if phases not in (1, 3):
+            raise ValueError(f"Phases must be 1 or 3, not {phases}")
+        if not self.is_internal:
+            raise ValueError(
+                f"{self.dev_id} is not the wallbox built into the Power Brain"
+            )
+        self.update_phase_mode()
+        if phases == self.phases:
+            return
+        # Ask now: the last poll may be older than the moment of plugging in
+        if self.phase_lock and self.brain.get_device_state(self.dev_id) != STATE_NO_VEHICLE:
+            raise ValueError(
+                "Phase switching is locked while a vehicle is connected "
+                "or the wallbox is not ready"
+            )
+        self.brain.write_evse_register(REG_RELAY_SELECT, 1 if phases == 1 else 0)
+        self.phases = phases
 
 
 class Meter(Device):

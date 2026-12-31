@@ -18,6 +18,7 @@ from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.exceptions import ConfigEntryNotReady
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.device_registry import DeviceEntry
 from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
@@ -26,6 +27,7 @@ from homeassistant.helpers.update_coordinator import UpdateFailed
 from .const import DOMAIN
 from .powerbrain import AuthenticationError
 from .powerbrain import Device
+from .powerbrain import Evse
 from .powerbrain import Powerbrain
 
 _LOGGER = logging.getLogger(__name__)
@@ -204,12 +206,15 @@ async def async_setup(hass: HomeAssistant, config):
             brain = hass.data[DOMAIN][entry.entry_id]
             host = call.data.get("powerbrain_host", "")
             if host == "" or host == brain.host:
-                dev_id = call.data.get("dev_id")
-                phases = call.data.get("phases", 3)
-                if dev_id in brain.devices:
-                    hass.async_add_executor_job(
-                        brain.devices[dev_id].set_phase_mode, phases
+                device = brain.devices.get(call.data.get("dev_id"))
+                if not isinstance(device, Evse):
+                    raise HomeAssistantError("dev_id does not name an EVSE")
+                try:
+                    await hass.async_add_executor_job(
+                        device.set_phase_mode, int(call.data.get("phases", 3))
                     )
+                except ValueError as exc:
+                    raise HomeAssistantError(str(exc)) from exc
 
     hass.services.async_register(DOMAIN, "enter_rfid", handle_enter_rfid)
     hass.services.async_register(DOMAIN, "set_meter", handle_set_meter)
