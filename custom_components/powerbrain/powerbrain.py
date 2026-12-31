@@ -20,8 +20,7 @@ API_MODBUS_EVSE = "/cnf?cmd=modbus&device=evse"
 # Registers of the wallbox built into the Power Brain, see
 # https://cfos-emobility.de/en/cfos-power-brain/modbus-registers.htm
 REG_RELAY_SELECT = 8087  # 0 = 3-phase contactor, 1 = 1-phase contactor
-REG_HARDWARE_FLAGS = 8113
-FLAG_SWITCH_WHILE_PLUGGED = 1 << 8
+STATE_NO_VEHICLE = 1  # "state" in get_dev_info: waiting, no vehicle connected
 
 
 class AuthenticationError(Exception):
@@ -81,6 +80,14 @@ class Powerbrain:
         for k, device in self.devices.items():
             attr = next((x for x in dev_info["devices"] if x["dev_id"] == k), "")
             device.update_status(attr)
+
+    def get_device_state(self, dev_id: str):
+        """Read the current state of a device."""
+        dev_info = requests.get(self.host + API_GET_DEV_INFO, timeout=5).json()
+        return next(
+            (x.get("state") for x in dev_info["devices"] if x["dev_id"] == dev_id),
+            None,
+        )
 
     def enter_rfid(self, rfid, dev=""):
         """Enter RFID or PIN code."""
@@ -311,6 +318,7 @@ class Evse(Device):
         self.brain.set_charging_rules(self.dev_id, rules)
 
     phases = None  # selected contactor: 1 or 3, None if unknown
+    phase_lock = True  # only allow switching while no vehicle is connected
 
     @property
     def is_internal(self) -> bool:
@@ -342,11 +350,14 @@ class Evse(Device):
             raise ValueError(
                 f"{self.dev_id} is not the wallbox built into the Power Brain"
             )
-        flags = self.brain.read_evse_register(REG_HARDWARE_FLAGS)
-        if not flags & FLAG_SWITCH_WHILE_PLUGGED:
+        self.update_phase_mode()
+        if phases == self.phases:
+            return
+        # Ask now: the last poll may be older than the moment of plugging in
+        if self.phase_lock and self.brain.get_device_state(self.dev_id) != STATE_NO_VEHICLE:
             raise ValueError(
-                "Phase switching while plugged in is not enabled in the Power Brain "
-                "(Configuration > Hardware)"
+                "Phase switching is locked while a vehicle is connected "
+                "or the wallbox is not ready"
             )
         self.brain.write_evse_register(REG_RELAY_SELECT, 1 if phases == 1 else 0)
         self.phases = phases

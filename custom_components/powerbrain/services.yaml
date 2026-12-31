@@ -269,7 +269,7 @@ set_phase_mode:
   description: >
     Set the charging phase mode for an EVSE (1-phase or 3-phase).
     Only for the wallbox built into the Power Brain (Modbus register 8087).
-    Requires phase switching while plugged in to be enabled.
+    Refused while a vehicle is connected if the Phase Switch Lock is on.
   fields:
     dev_id:
       name: Device Id
