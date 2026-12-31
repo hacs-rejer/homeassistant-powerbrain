@@ -268,7 +268,8 @@ set_phase_mode:
   name: Set Phase Mode
   description: >
     Set the charging phase mode for an EVSE (1-phase or 3-phase).
-    Uses Modbus register 8044 to set the used_phases bitfield.
+    Only for the wallbox built into the Power Brain (Modbus register 8087).
+    Requires phase switching while plugged in to be enabled.
   fields:
     dev_id:
       name: Device Id
@@ -277,7 +278,7 @@ set_phase_mode:
       example: "E1"
     phases:
       name: Phases
-      description: "Number of phases: 1 = single-phase (L1 only), 3 = three-phase (L1+L2+L3)"
+      description: "Number of phases: 1 = single-phase (L1 only), 3 = three-phase"
       required: true
       example: 1
     powerbrain_host:
